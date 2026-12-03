@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-항공교육훈련포털 '무인멀티콥터 조종교육 필기 재시험' 12/8, 1/26 자리 감시 → Gmail 알림
+항공교육훈련포털 무인멀티콥터 '재입과과정' 12/8, 1/26 자리 감시 → Gmail 알림
 - 시작 시 10~40초 랜덤 대기
 - 로그인 캡차는 ddddocr 자동 인식 (최대 3회)
 - 같은 자리로 중복 메일 안 보냄 (state.json, Actions 캐시로 유지)
 """
 import os
 import sys
+# 같은 폴더의 inspect.py 가 파이썬 표준모듈 inspect 와 충돌하지 않게 (지우지 마세요)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _HERE]
 import re
 import json
 import time
@@ -25,7 +28,6 @@ from playwright.sync_api import sync_playwright
 
 # ===================== 설정 =====================
 LOGIN_URL = os.environ.get("LOGIN_URL", "").strip()
-TARGET_URL = os.environ.get("TARGET_URL", "").strip()
 PORTAL_ID = os.environ.get("PORTAL_ID", "")
 PORTAL_PW = os.environ.get("PORTAL_PW", "")
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
@@ -37,20 +39,24 @@ OUT = Path("out")
 
 MAX_TRY = 3
 START_DELAY = (10, 40)                 # 시작 랜덤 대기(초)
-# 접수신청 목록에서 찾을 과정 이름 (로그상 '조종교육교관과정(무인멀티콥터)' 한 줄만 '적격'으로 보임)
+# 접수신청 목록에서 [교육신청]을 누를 과정 (로그상 '적격'으로 떠 있는 줄)
 COURSE_KEYS = ["조종교육교관과정(무인멀티콥터)", "무인멀티콥터"]
 APPLY_BTN_WORDS = ["교육신청", "신청", "접수"]
-SCHEDULE_URL = "https://www.kaa.atims.kr/pubs/coltvedc/schdulMngt/view/drone/list.do"   # 교육일정 조회(로그인 불필요)
-PROBLEM_ALERT_AFTER = 8                # 연속 8회(약 2시간) 로그인 실패/목록 못 찾으면 1회 경고메일
+PROBLEM_ALERT_AFTER = 8                # 연속 8회(약 2시간) 실패하면 1회 경고메일
 
-# 행(줄) 안에 이 중 하나라도 있어야 감시 대상으로 인정 (비우면 날짜만 봄)
-REQUIRE_ANY = []          # 과정 상세(차수 목록) 화면이라 날짜만으로 찾음
+# 캘린더에서 볼 과정 이름 (이 글자가 있는 일정만 봄)
+KEYWORD = "재입과"
 
-# 감시 날짜: 이름 → 정규식 (JS 정규식)
+# 감시 날짜: (표시이름, 년, 월, 일)
+TARGETS = [("12월 8일", 2026, 12, 8), ("1월 26일", 2027, 1, 26)]
+MAX_MONTH_MOVES = 3                    # 다음 달 버튼 최대 몇 번 누를지
+
+# 목록형(날짜가 2026.12.08 처럼 적힌 경우) 대비 정규식
 DATES = {
     "12월 8일": r"(?<!\d)(2026\s*[./-]\s*12\s*[./-]\s*0?8|12\s*[./-]\s*0?8|12월\s*0?8일)(?!\d)",
     "1월 26일": r"(?<!\d)(2027\s*[./-]\s*0?1\s*[./-]\s*26|0?1\s*[./-]\s*26|0?1월\s*26일)(?!\d)",
 }
+REQUIRE_ANY = [KEYWORD]
 OPEN_WORDS = ["접수가능", "접수중", "신청가능", "접수하기", "신청하기"]
 CLOSED_WORDS = ["마감", "정원초과", "접수종료", "종료", "불가", "대기"]
 
@@ -271,7 +277,7 @@ def debug_page(page, tag):
     hits = []
     for line in body.splitlines():
         t = line.strip()
-        if t and (any(w in t for w in ["멀티콥터", "재시험", "필기", "초경량", "조회", "검색", "접수"])
+        if t and (any(w in t for w in ["멀티콥터", "재입과", "재시험", "필기", "신청", "접수", "월", "마감", "잔여"])
                   or re.search(r"20\d\d[./-]\d{1,2}[./-]\d{1,2}", t)):
             hits.append(t[:150])
     for h in hits[:40]:
@@ -299,15 +305,68 @@ def check_here(page, tag, results):
     return rows
 
 
-def goto_and_check(page, url, tag, results):
-    page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    wait_idle(page)
-    time.sleep(random.uniform(1.5, 3))
-    return check_here(page, tag, results)
+CAL_JS = r"""
+([kw, closedWords]) => {
+  const vis = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const pad = n => String(n).padStart(2, '0');
+  const ymRe = /(20\d\d)\s*[.년\-\/]\s*(\d{1,2})(?!\d)\s*월?/;
+  // 1) 달력 제목(년/월)
+  let ym = null, ymText = '';
+  const heads = [...document.querySelectorAll(
+      "[class*=month],[class*=Month],[id*=month],[class*=toolbar] h2,[class*=fc-] h2,[class*=cal] [class*=tit]," +
+      "[class*=cal] strong,[class*=cal] h2,[class*=cal] h3,[class*=cal] h4,[class*=cal] span,caption,h2,h3,h4,strong,span,em,p,div")]
+      .filter(vis);
+  for (const e of heads) {
+    const t = norm(e.innerText);
+    if (t.length > 25) continue;
+    const m = t.match(ymRe);
+    if (m) { ym = [parseInt(m[1]), parseInt(m[2])]; ymText = t; break; }
+  }
+  // 2) data-date 칸 (FullCalendar 등)
+  const dd = [...document.querySelectorAll('[data-date]')].filter(e => vis(e) && /^\d{4}-\d{2}-\d{2}/.test(e.getAttribute('data-date')));
+  const dataDates = [...new Set(dd.map(e => e.getAttribute('data-date').slice(0, 10)))].sort();
+  const tds = [...document.querySelectorAll('td')].filter(vis);
+  // 3) 일정(이벤트)처럼 보이는 글자 요소들 (가장 안쪽만)
+  const evSel = 'td a, td span, td div, td li, td p, td strong, td em, [class*=event], [class*=Event], [class*=schedule], [class*=sch]';
+  let evs = [...document.querySelectorAll(evSel)].filter(e => vis(e) && /[가-힣]/.test(norm(e.innerText)) && norm(e.innerText).length <= 120);
+  evs = evs.filter(e => !evs.some(o => o !== e && e.contains(o) && norm(o.innerText) === norm(e.innerText)));
+  evs = evs.filter(e => !evs.some(o => o !== e && e.contains(o)));   // 안쪽 것만
+  const inter = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 &&
+                          Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+  const allEvents = [], hits = [];
+  for (const e of evs) {
+    const t = norm(e.innerText);
+    if (/^(일|월|화|수|목|금|토|오늘|today|이전|다음|이전달|다음달)$/i.test(t)) continue;
+    allEvents.push(t.slice(0, 80));
+    if (!t.includes(kw)) continue;
+    const r = e.getBoundingClientRect();
+    let dates = [];
+    // (a) data-date 칸과 겹치는 위치로 날짜 결정
+    for (const c of dd) {
+      if (c.contains(e) || inter(r, c.getBoundingClientRect())) dates.push(c.getAttribute('data-date').slice(0, 10));
+    }
+    // (b) 숫자로 시작하는 td 안에 들어있으면 그 날짜
+    if (!dates.length && ym) {
+      const td = e.closest('td');
+      const m = td && norm(td.innerText).match(/^(\d{1,2})(?!\d)/);
+      const cls = td ? ((td.getAttribute('class') || '') + ' ' + (td.parentElement.getAttribute('class') || '')) : '';
+      if (m && !/prev|next|other|dim|disable|gray|grey/i.test(cls)) dates.push(`${ym[0]}-${pad(ym[1])}-${pad(parseInt(m[1]))}`);
+    }
+    const ctxText = norm((e.closest('td') || e).innerText);
+    let closed = closedWords.find(w => (t + ctxText).replace(/\s/g, '').includes(w)) || '';
+    const seat = (t + ' ' + ctxText).match(/(잔여|남은|여석)\D{0,6}(\d+)/);
+    if (!closed && seat && parseInt(seat[2]) === 0) closed = seat[0];
+    hits.push({text: t.slice(0, 150), dates: [...new Set(dates)].sort(), closed,
+               cls: (e.getAttribute('class') || '').slice(0, 60)});
+  }
+  return {ym, ymText, tdCount: tds.length, dataDates, allEvents: [...new Set(allEvents)].slice(0, 40), hits};
+}
+"""
 
 
 def click_in_course_row(page, btn_words, tag):
-    """과정 이름이 있는 줄에서 버튼(교육신청/일정조회)을 눌러 차수 목록 화면으로 이동. 새 창이면 그 창을 돌려줌"""
+    """과정 이름이 있는 줄에서 [교육신청] 버튼 클릭. 새 창이면 그 창을 돌려줌"""
     row = None
     for key in COURSE_KEYS:
         loc = page.locator("tr", has_text=key)
@@ -335,7 +394,7 @@ def click_in_course_row(page, btn_words, tag):
     before = len(ctx.pages)
     btn.click()
     wait_idle(page)
-    time.sleep(random.uniform(2, 3.5))
+    time.sleep(random.uniform(2.5, 4))
     if len(ctx.pages) > before:            # 팝업 새 창
         newp = ctx.pages[-1]
         try:
@@ -343,39 +402,150 @@ def click_in_course_row(page, btn_words, tag):
         except Exception:
             pass
         wait_idle(newp)
+        time.sleep(1.5)
         log(f"[{tag}] 새 창 열림: {newp.url}")
         return newp
-    return page                            # 같은 창 이동 또는 레이어 팝업
+    return page
+
+
+def find_calendar(page, wait_s=8):
+    """페이지(와 iframe)들 중 달력이 있는 곳을 찾아 (frame, 결과) 반환. 늦게 그려지는 달력 대비 최대 wait_s초 대기"""
+    end = time.time() + wait_s
+    best = (None, None)
+    while True:
+        for f in page.frames:
+            try:
+                info = f.evaluate(CAL_JS, [KEYWORD, CLOSED_WORDS])
+            except Exception:
+                continue
+            good = info.get("tdCount", 0) >= 28 or len(info.get("dataDates", [])) >= 28
+            if good and (info.get("ym") or info.get("dataDates")):
+                return f, info
+            if good and best[0] is None:
+                best = (f, info)
+        if time.time() > end:
+            return best
+        time.sleep(1)
+
+
+def click_next_month(frame):
+    sels = ["a:has-text('다음달')", "button:has-text('다음달')", "a:has-text('다음 달')", "button:has-text('다음 달')",
+            "[title*='다음']", "[alt*='다음']", "[class*=next]", "[id*=next]", "[class*=Next]",
+            "a:text-is('>')", "button:text-is('>')", "a:text-is('▶')", "button:text-is('▶')",
+            "a:text-is('›')", "button:text-is('›')", "a:text-is('다음')", "button:text-is('다음')"]
+    for sel in sels:
+        loc = frame.locator(sel)
+        try:
+            for i in range(min(loc.count(), 5)):
+                el_ = loc.nth(i)
+                if el_.is_visible():
+                    tag = el_.evaluate("e => e.tagName")
+                    if tag == "IMG":
+                        el_ = el_.locator("xpath=..")
+                    el_.click()
+                    return sel
+        except Exception:
+            continue
+    return None
+
+
+def month_days(y, m):
+    import calendar
+    return {f"{y}-{m:02d}-{d:02d}" for d in range(1, calendar.monthrange(y, m)[1] + 1)}
+
+
+def read_calendar(page, results):
+    """달력에서 12/8, 1/26 날짜의 재입과 일정 확인. 필요하면 다음 달로 넘김"""
+    frame, info = find_calendar(page)
+    if frame is None:
+        log("[달력] 달력을 못 찾음")
+        debug_page(page, "달력없음")
+        return False
+    want = {label: f"{y}-{m:02d}-{d:02d}" for label, y, m, d in TARGETS}
+    covered, hits_by_date, views = set(), {}, set()
+    for move in range(MAX_MONTH_MOVES + 1):
+        dd = info.get("dataDates") or []
+        ym = tuple(info["ym"]) if info.get("ym") else None
+        view_key = (ym, dd[0] if dd else None, dd[-1] if dd else None)
+        log(f"[달력] 제목='{info.get('ymText') or '?'}' data-date {len(dd)}개"
+            f"{(' (' + dd[0] + '~' + dd[-1] + ')') if dd else ''} / 일정글자 {len(info['allEvents'])}개 / '{KEYWORD}' {len(info['hits'])}개")
+        for t in info["allEvents"][:25]:
+            log(f"    · {t}")
+        for h in info["hits"]:
+            log(f"    ★ {h['dates'] or '날짜모름'} {h['text'][:90]} {('[' + h['closed'] + ']') if h['closed'] else ''}")
+        if view_key in views:
+            log("[달력] 다음 달로 안 넘어감")
+            break
+        views.add(view_key)
+        # 이 화면에서 확인 가능한 날짜 범위
+        if dd:
+            covered |= set(dd)
+        elif ym:
+            covered |= month_days(*ym)
+        else:
+            log("[달력] 년/월도 data-date도 못 읽음")
+            debug_page(page, "달력_날짜모름")
+            return False
+        for h in info["hits"]:
+            for d in h["dates"]:
+                hits_by_date.setdefault(d, []).append(h)
+        if all(v in covered for v in want.values()):
+            break
+        if move == MAX_MONTH_MOVES:
+            break
+        sel = click_next_month(frame)
+        if not sel:
+            log("[달력] 다음 달 버튼을 못 찾음")
+            debug_page(page, "달력_다음달버튼없음")
+            break
+        log(f"[달력] 다음 달 클릭 ({sel})")
+        wait_idle(page, 10000)
+        time.sleep(random.uniform(2, 3.5))
+        frame, info = find_calendar(page)
+        if frame is None:
+            log("[달력] 다음 달로 넘긴 뒤 달력을 못 찾음")
+            break
+
+    if DEBUG:
+        debug_page(page, "달력_마지막화면")
+    found_any = False
+    for label, iso in want.items():
+        if iso not in covered:
+            log(f"  → {label}: 달력에서 그 달을 확인 못함")
+            continue
+        found_any = True
+        hs = hits_by_date.get(iso, [])
+        if not hs:
+            log(f"  → {label}: '{KEYWORD}' 일정 없음 (자리 없음)")
+            results.append({"dates": [label], "status": "closed", "reason": "달력에 없음", "text": "", "url": page.url})
+        for h in hs:
+            status = "closed" if h["closed"] else "open"
+            reason = h["closed"] or f"달력 {iso}에 {KEYWORD} 일정 표시됨"
+            log(f"  → {label}: [{status}] {reason} | {h['text'][:90]}")
+            results.append({"dates": [label], "status": status, "reason": reason, "text": h["text"], "url": page.url})
+    return found_any
 
 
 def collect_rows(page):
     results = []
-    # ① 접수신청 목록 → 무인멀티콥터 줄의 [교육신청] 클릭 → 차수(날짜) 목록 확인
     page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
     wait_idle(page)
     time.sleep(random.uniform(1, 2.5))
     p2 = click_in_course_row(page, APPLY_BTN_WORDS, "접수신청")
-    if p2 is not None and check_here(p2, "접수신청_차수목록", results):
+    if p2 is None:
+        debug_page(page, "접수신청목록")
         return results
-    # ② 못 찾으면 교육일정 조회 → 무인멀티콥터 줄의 [일정조회] 로 한 번 더 (원인 파악용)
-    try:
-        page.goto(SCHEDULE_URL, wait_until="domcontentloaded", timeout=30000)
-        wait_idle(page)
-        time.sleep(random.uniform(1, 2.5))
-        p3 = click_in_course_row(page, ["일정조회"], "교육일정")
-        if p3 is not None:
-            for r in check_here(p3, "교육일정_차수목록", []):
-                r["status"] = "unknown"          # 일정조회 화면은 접수 가능 여부 판단용이 아님
-                results.append(r)
-    except Exception as e:
-        log(f"[교육일정] 실패: {e}")
+    if read_calendar(p2, results):
+        return results
+    # 달력 해석이 안 되면 목록형(2026.12.08 같은 날짜 글자)으로 한 번 더
+    check_here(p2, "교육신청후_목록형", results)
     return results
 
 
 # ===================== 메인 =====================
 def main():
     if TEST_EMAIL:
-        ok = send_mail("[테스트] 재시험 자리 감시 메일 테스트", "메일 설정이 정상입니다.")
+        ok = send_mail("[테스트] 재입과 자리 감시 메일 테스트", "메일 설정이 정상입니다.")
         return 0 if ok else 1
 
     delay = random.uniform(*START_DELAY)
@@ -415,11 +585,8 @@ def main():
                 problem = f"{MAX_TRY}회 연속 로그인 실패 (캡차 인식 실패 또는 계정 문제)"
             else:
                 rows = collect_rows(page)
-                retest = [r for r in rows if "재시험" in r["text"]]
-                if retest:
-                    rows = retest
                 if not rows:
-                    problem = "12/8·1/26 재시험 행을 찾지 못함 (페이지 구조/주소 확인 필요)"
+                    problem = "달력/일정을 읽지 못함 (페이지 구조 확인 필요)"
                 for r in rows:
                     log(f"  {r['dates']} [{r['status']}] {r['reason']} | {r['text'][:120]}")
 
@@ -432,11 +599,11 @@ def main():
                         if d in st["alerted"]:
                             log(f"  {d}: 이미 알림 보냄 → 생략")
                             continue
-                        body = (f"무인멀티콥터 필기 재시험 {d} 자리가 접수 가능해 보입니다!\n\n"
+                        body = (f"무인멀티콥터 {KEYWORD}과정 {d} 자리가 접수 가능해 보입니다!\n\n"
                                 f"판단 근거: {r['reason']}\n행 내용: {r['text']}\n\n"
                                 f"페이지: {r['url']}\n확인 시각: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                                 f"바로 로그인해서 접수하세요.")
-                        if send_mail(f"[자리 알림] 무인멀티콥터 재시험 {d} 접수 가능", body):
+                        if send_mail(f"[자리 알림] {KEYWORD}과정 {d} 신청 가능", body):
                             st["alerted"].append(d)
                 # 다시 마감되면 알림 기록 지움 → 다음에 또 열리면 다시 알림
                 st["alerted"] = [d for d in st["alerted"] if d in open_now]
@@ -449,7 +616,7 @@ def main():
         st["fail_count"] = st.get("fail_count", 0) + 1
         log(f"문제 발생({st['fail_count']}회 연속): {problem}")
         if st["fail_count"] >= PROBLEM_ALERT_AFTER and not st.get("problem_alerted"):
-            if send_mail("[감시 경고] 재시험 자리 감시가 계속 실패 중",
+            if send_mail("[감시 경고] 재입과 자리 감시가 계속 실패 중",
                          f"{st['fail_count']}회 연속 실패했습니다.\n\n{problem}\n\nGitHub Actions 로그를 확인하세요."):
                 st["problem_alerted"] = True
     else:
