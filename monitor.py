@@ -33,6 +33,8 @@ GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
 ALERT_TO = os.environ.get("ALERT_TO", "").strip() or GMAIL_ADDRESS
 TEST_EMAIL = os.environ.get("TEST_EMAIL", "false").lower() == "true"
+DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
+OUT = Path("out")
 
 MAX_TRY = 3
 START_DELAY = (10, 40)                 # 시작 랜덤 대기(초)
@@ -198,7 +200,7 @@ def login(page, dialogs):
         if dialogs:
             log(f"  알림창: {' / '.join(dialogs)}")
         if is_logged_in(page):
-            log("로그인 성공")
+            log(f"로그인 성공 (현재 주소: {page.url})")
             return True
         time.sleep(random.uniform(3, 8))
     return False
@@ -210,13 +212,26 @@ ROWS_JS = r"""
   const vis = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   const dateRes = Object.entries(dates).map(([k, v]) => [k, new RegExp(v)]);
-  const cand = [...document.querySelectorAll('tr, li')].filter(e => {
+  const ok = e => {
+    if (!vis(e)) return false;
     const t = norm(e.innerText);
-    if (!t || t.length > 600) return false;
+    if (!t || t.length > 800) return false;
     if (!dateRes.some(([, r]) => r.test(t))) return false;
     return requireAny.length === 0 || requireAny.some(w => t.includes(w));
-  });
-  const rows = cand.filter(e => !cand.some(o => o !== e && e.contains(o)));   // 가장 안쪽 행만
+  };
+  let cand = [...document.querySelectorAll('tr, li, dl')].filter(ok);
+  if (!cand.length) {   // 표(tr)/목록(li)이 아니면 div 카드형으로 다시 찾기
+    cand = [...document.querySelectorAll('div, article, section, p')].filter(ok);
+    cand = cand.filter(e => !cand.some(o => o !== e && e.contains(o)));
+    // 버튼이 옆 칸에 있을 수 있으니 버튼 있는 조상까지 넓힘
+    cand = cand.map(e => {
+      let a = e;
+      while (a.parentElement && !a.querySelector('a, button, input[type=button]') &&
+             norm(a.parentElement.innerText).length < 800) a = a.parentElement;
+      return a;
+    });
+  }
+  const rows = [...new Set(cand)].filter((e, _, arr) => !arr.some(o => o !== e && e.contains(o)));   // 가장 안쪽 행만
   return rows.map(r => {
     const t = norm(r.innerText);
     const tNoSpace = t.replace(/\s/g, '');
@@ -271,32 +286,80 @@ def check_page(page):
     return page.evaluate(ROWS_JS, [DATES, REQUIRE_ANY, OPEN_WORDS, CLOSED_WORDS])
 
 
+def debug_page(page, tag):
+    """못 찾았을 때 원인 파악용: 주소/제목/키워드 줄을 로그로, DEBUG면 파일 저장"""
+    try:
+        title = page.title()
+        body = page.inner_text("body", timeout=5000)
+    except Exception:
+        title, body = "", ""
+    log(f"  [디버그:{tag}] 주소={page.url} 제목={title} 글자수={len(body)}")
+    hits = []
+    for line in body.splitlines():
+        t = line.strip()
+        if t and (any(w in t for w in ["멀티콥터", "재시험", "필기", "초경량", "조회", "검색", "접수"])
+                  or re.search(r"20\d\d[./-]\d{1,2}[./-]\d{1,2}", t)):
+            hits.append(t[:150])
+    for h in hits[:40]:
+        log(f"    | {h}")
+    if not hits:
+        log("    | (관련 글자 없음)")
+    if DEBUG:
+        OUT.mkdir(exist_ok=True)
+        name = re.sub(r"[^0-9A-Za-z가-힣]+", "_", tag)[:30]
+        try:
+            page.screenshot(path=str(OUT / f"{name}.png"), full_page=True)
+            (OUT / f"{name}.html").write_text(page.content(), encoding="utf-8")
+        except Exception as e:
+            log(f"    디버그 저장 실패: {e}")
+
+
+def check_here(page, tag, results):
+    rows = check_page(page)
+    log(f"[{tag}] {page.url} → 해당 행 {len(rows)}개")
+    for r in rows:
+        r["url"] = page.url
+        results.append(r)
+    if not rows:
+        debug_page(page, tag)
+    return rows
+
+
+def goto_and_check(page, url, tag, results):
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    wait_idle(page)
+    time.sleep(random.uniform(1.5, 3))
+    return check_here(page, tag, results)
+
+
 def collect_rows(page):
     results = []
-    if TARGET_URL:
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-        wait_idle(page)
-        time.sleep(2)
-        for r in check_page(page):
-            r["url"] = page.url
-            results.append(r)
+    # ① 로그인 직후 도착한 페이지 (보통 LOGIN_URL로 지정한 접수신청 목록으로 돌아옴)
+    if check_here(page, "로그인직후", results):
         return results
-
+    # ② 재시험 페이지 주소 / 접수신청 목록 주소 직접 열기
+    for url, tag in [(TARGET_URL, "TARGET_URL"), (LOGIN_URL, "LOGIN_URL")]:
+        if url and url != page.url:
+            try:
+                if goto_and_check(page, url, tag, results):
+                    return results
+            except Exception as e:
+                log(f"[{tag}] 열기 실패: {e}")
+    # ③ 메뉴 링크 자동 탐색
     home_url = page.url
+    links = page.evaluate(LINKS_JS)
     targets, seen = [], set()
-    for ln in page.evaluate(LINKS_JS):
+    for ln in links:
         key = (ln["href"], ln["onclick"])
         if ln["text"] in MENU_TEXTS and key not in seen and (ln["href"] not in ("", "#") or ln["onclick"]):
             seen.add(key)
             targets.append(ln)
+    log(f"메뉴 링크 {len(links)}개 중 대상 {len(targets)}개: {[t['text'] for t in targets]}")
     for ln in targets[:MAX_PAGES]:
         try:
             if open_link(page, home_url, ln):
-                rows = check_page(page)
-                log(f"[{ln['text']}] {page.url} → 해당 행 {len(rows)}개")
-                for r in rows:
-                    r["url"] = page.url
-                    results.append(r)
+                if check_here(page, ln["text"], results):
+                    break
         except Exception as e:
             log(f"[{ln['text']}] 열기 실패: {e}")
     return results
