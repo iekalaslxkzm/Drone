@@ -48,8 +48,10 @@ PROBLEM_ALERT_AFTER = 8                # 연속 8회(약 2시간) 실패하면 1
 # (실제 달력 일정은 '78차(시흥드론교육센터 1층 대강당)' 형태라 '재입과' 글자가 없음 → '차'로 모든 차수 감시)
 KEYWORD = "차"
 
-# 감시 날짜: (표시이름, 년, 월, 일)
-TARGETS = [("12월 8일", 2026, 12, 8), ("1월 26일", 2027, 1, 26)]
+# 감시 대상: (표시이름, 년, 월, 일, 차수)  ← 이 두 개만 봄
+#  26-79차(64명) : 12.08(화) 14시 / 시흥드론교육센터 1층 대강당
+#  27-1차(64명)  : 27.01.26(화) 14시 / 시흥드론교육센터 1층 대강당
+TARGETS = [("12월 8일 79차", 2026, 12, 8, "79차"), ("1월 26일 1차", 2027, 1, 26, "1차")]
 MAX_MONTH_MOVES = 3                    # 다음 달 버튼 최대 몇 번 누를지
 
 # 목록형(날짜가 2026.12.08 처럼 적힌 경우) 대비 정규식
@@ -362,8 +364,17 @@ CAL_JS = r"""
     let closed = closedWords.find(w => (t + ctxText).replace(/\s/g, '').includes(w)) || '';
     const seat = (t + ' ' + ctxText).match(/(잔여|남은|여석)\D{0,6}(\d+)/);
     if (!closed && seat && parseInt(seat[2]) === 0) closed = seat[0];
+    // 글자 대신 클래스명(end/close/finish/full/disable 등)으로 마감 표시하는 경우
+    const clsChain = [];
+    for (let a = e; a && a !== box.parentElement && a.tagName !== 'TD'; a = a.parentElement) clsChain.push(a.getAttribute('class') || '');
+    const clsAll = clsChain.join(' ');
+    if (!closed && /end|close|finish|full|disabl|magam|deadline/i.test(clsAll)) closed = '클래스:' + clsAll.trim().slice(0, 40);
+    const cs = getComputedStyle(e);
     hits.push({text: t.slice(0, 150), dates: [...new Set(dates)].sort(), closed,
-               cls: (e.getAttribute('class') || '').slice(0, 60)});
+               cls: clsAll.trim().slice(0, 80), box: ctxText.slice(0, 120),
+               click: ((e.closest('a') && e.closest('a').getAttribute('href')) || e.getAttribute('onclick') ||
+                       (e.closest('[onclick]') && e.closest('[onclick]').getAttribute('onclick')) || '').slice(0, 80),
+               color: cs.color + ' / ' + cs.backgroundColor + ' / ' + cs.textDecorationLine});
   }
   return {ym, ymText, tdCount: tds.length, dataDates, allEvents: [...new Set(allEvents)].slice(0, 40), hits};
 }
@@ -466,7 +477,8 @@ def read_calendar(page, results):
         log("[달력] 달력을 못 찾음")
         debug_page(page, "달력없음")
         return False
-    want = {label: f"{y}-{m:02d}-{d:02d}" for label, y, m, d in TARGETS}
+    want = {label: f"{y}-{m:02d}-{d:02d}" for label, y, m, d, _ in TARGETS}
+    names = {label: n for label, _, _, _, n in TARGETS}
     covered, hits_by_date, views = set(), {}, set()
     for move in range(MAX_MONTH_MOVES + 1):
         dd = info.get("dataDates") or []
@@ -477,7 +489,8 @@ def read_calendar(page, results):
         for t in info["allEvents"][:25]:
             log(f"    · {t}")
         for h in info["hits"]:
-            log(f"    ★ {h['dates'] or '날짜모름'} {h['text'][:90]} {('[' + h['closed'] + ']') if h['closed'] else '[마감표시 없음]'}")
+            log(f"    ★ {h['dates'] or '날짜모름'} {h['text'][:60]} {('[' + h['closed'] + ']') if h['closed'] else '[마감표시 없음]'}")
+            log(f"        덩어리='{h['box'][:70]}' class='{h['cls'][:50]}' 클릭='{h['click'][:50]}' 색={h['color']}")
         if view_key in views:
             log("[달력] 다음 달로 안 넘어감")
             break
@@ -519,7 +532,9 @@ def read_calendar(page, results):
             log(f"  → {label}: 달력에서 그 달을 확인 못함")
             continue
         found_any = True
-        hs = hits_by_date.get(iso, [])
+        hs_all = hits_by_date.get(iso, [])
+        nm = names[label]
+        hs = [h for h in hs_all if re.search(r"(?<!\d)" + re.escape(nm), h["text"])] or hs_all
         if not hs:
             log(f"  → {label}: 그 날짜에 차수 일정 없음")
             results.append({"dates": [label], "status": "closed", "reason": "달력에 없음", "text": "", "url": page.url})
