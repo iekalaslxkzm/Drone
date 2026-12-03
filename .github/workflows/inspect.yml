@@ -14,7 +14,7 @@ jobs:
       - run: |
           pip install playwright
           playwright install chromium
-      - run: python inspect.py
+      - run: python check.py
       - name: 결과 파일 저장
         uses: actions/upload-artifact@v4
         with:
