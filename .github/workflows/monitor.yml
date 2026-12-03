@@ -9,6 +9,10 @@ on:
         description: "메일 테스트만 하기 (true/false)"
         required: false
         default: "false"
+      debug:
+        description: "못 찾을 때 화면/HTML 저장해서 올리기 (true/false)"
+        required: false
+        default: "false"
 
 concurrency:
   group: monitor
@@ -49,6 +53,7 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           TEST_EMAIL: ${{ github.event.inputs.test_email || 'false' }}
+          DEBUG: ${{ github.event.inputs.debug || 'false' }}
         run: python monitor.py
 
       - name: Save state
@@ -57,3 +62,12 @@ jobs:
         with:
           path: state.json
           key: monitor-state-${{ github.run_id }}
+
+      - name: Upload debug files
+        if: always() && github.event.inputs.debug == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-debug
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 2
