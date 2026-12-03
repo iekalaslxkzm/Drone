@@ -44,8 +44,9 @@ COURSE_KEYS = ["조종교육교관과정(무인멀티콥터)", "무인멀티콥�
 APPLY_BTN_WORDS = ["교육신청", "신청", "접수"]
 PROBLEM_ALERT_AFTER = 8                # 연속 8회(약 2시간) 실패하면 1회 경고메일
 
-# 캘린더에서 볼 과정 이름 (이 글자가 있는 일정만 봄)
-KEYWORD = "재입과"
+# 달력 일정 중 이 글자가 들어간 것만 봄
+# (실제 달력 일정은 '78차(시흥드론교육센터 1층 대강당)' 형태라 '재입과' 글자가 없음 → '차'로 모든 차수 감시)
+KEYWORD = "차"
 
 # 감시 날짜: (표시이름, 년, 월, 일)
 TARGETS = [("12월 8일", 2026, 12, 8), ("1월 26일", 2027, 1, 26)]
@@ -353,7 +354,11 @@ CAL_JS = r"""
       const cls = td ? ((td.getAttribute('class') || '') + ' ' + (td.parentElement.getAttribute('class') || '')) : '';
       if (m && !/prev|next|other|dim|disable|gray|grey/i.test(cls)) dates.push(`${ym[0]}-${pad(ym[1])}-${pad(parseInt(m[1]))}`);
     }
-    const ctxText = norm((e.closest('td') || e).innerText);
+    // 이 일정 하나만 들어있는 가장 큰 덩어리까지 넓혀서 '마감' 표시 확인 (같은 칸 다른 차수의 마감과 섞이지 않게)
+    let box = e;
+    while (box.parentElement && box.parentElement.tagName !== 'TR' && box.parentElement !== document.body &&
+           evs.filter(o => box.parentElement.contains(o) && norm(o.innerText).includes(kw)).length <= 1) box = box.parentElement;
+    const ctxText = norm(box.innerText);
     let closed = closedWords.find(w => (t + ctxText).replace(/\s/g, '').includes(w)) || '';
     const seat = (t + ' ' + ctxText).match(/(잔여|남은|여석)\D{0,6}(\d+)/);
     if (!closed && seat && parseInt(seat[2]) === 0) closed = seat[0];
@@ -472,7 +477,7 @@ def read_calendar(page, results):
         for t in info["allEvents"][:25]:
             log(f"    · {t}")
         for h in info["hits"]:
-            log(f"    ★ {h['dates'] or '날짜모름'} {h['text'][:90]} {('[' + h['closed'] + ']') if h['closed'] else ''}")
+            log(f"    ★ {h['dates'] or '날짜모름'} {h['text'][:90]} {('[' + h['closed'] + ']') if h['closed'] else '[마감표시 없음]'}")
         if view_key in views:
             log("[달력] 다음 달로 안 넘어감")
             break
@@ -516,11 +521,11 @@ def read_calendar(page, results):
         found_any = True
         hs = hits_by_date.get(iso, [])
         if not hs:
-            log(f"  → {label}: '{KEYWORD}' 일정 없음 (자리 없음)")
+            log(f"  → {label}: 그 날짜에 차수 일정 없음")
             results.append({"dates": [label], "status": "closed", "reason": "달력에 없음", "text": "", "url": page.url})
         for h in hs:
             status = "closed" if h["closed"] else "open"
-            reason = h["closed"] or f"달력 {iso}에 {KEYWORD} 일정 표시됨"
+            reason = h["closed"] or f"달력 {iso}에 마감 표시 없는 차수 있음"
             log(f"  → {label}: [{status}] {reason} | {h['text'][:90]}")
             results.append({"dates": [label], "status": status, "reason": reason, "text": h["text"], "url": page.url})
     return found_any
@@ -599,11 +604,11 @@ def main():
                         if d in st["alerted"]:
                             log(f"  {d}: 이미 알림 보냄 → 생략")
                             continue
-                        body = (f"무인멀티콥터 {KEYWORD}과정 {d} 자리가 접수 가능해 보입니다!\n\n"
+                        body = (f"조종교육교관과정(무인멀티콥터) {d} 차수가 마감이 아닌 상태로 보입니다!\n\n"
                                 f"판단 근거: {r['reason']}\n행 내용: {r['text']}\n\n"
                                 f"페이지: {r['url']}\n확인 시각: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                                 f"바로 로그인해서 접수하세요.")
-                        if send_mail(f"[자리 알림] {KEYWORD}과정 {d} 신청 가능", body):
+                        if send_mail(f"[자리 알림] 무인멀티콥터 {d} 신청 가능", body):
                             st["alerted"].append(d)
                 # 다시 마감되면 알림 기록 지움 → 다음에 또 열리면 다시 알림
                 st["alerted"] = [d for d in st["alerted"] if d in open_now]
