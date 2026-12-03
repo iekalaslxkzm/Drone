@@ -16,7 +16,6 @@ import traceback
 from email.mime.text import MIMEText
 from email.header import Header
 from pathlib import Path
-from urllib.parse import urljoin
 
 from PIL import Image
 if not hasattr(Image, "ANTIALIAS"):
@@ -26,7 +25,7 @@ from playwright.sync_api import sync_playwright
 
 # ===================== 설정 =====================
 LOGIN_URL = os.environ.get("LOGIN_URL", "").strip()
-TARGET_URL = os.environ.get("TARGET_URL", "").strip()     # 재시험 접수 페이지 주소 (알면 넣기, 모르면 메뉴 자동 탐색)
+TARGET_URL = os.environ.get("TARGET_URL", "").strip()
 PORTAL_ID = os.environ.get("PORTAL_ID", "")
 PORTAL_PW = os.environ.get("PORTAL_PW", "")
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
@@ -38,12 +37,14 @@ OUT = Path("out")
 
 MAX_TRY = 3
 START_DELAY = (10, 40)                 # 시작 랜덤 대기(초)
-MENU_TEXTS = ["교육일정 조회", "초경량비행장치", "접수신청"]
-MAX_PAGES = 8
+# 접수신청 목록에서 찾을 과정 이름 (로그상 '조종교육교관과정(무인멀티콥터)' 한 줄만 '적격'으로 보임)
+COURSE_KEYS = ["조종교육교관과정(무인멀티콥터)", "무인멀티콥터"]
+APPLY_BTN_WORDS = ["교육신청", "신청", "접수"]
+SCHEDULE_URL = "https://www.kaa.atims.kr/pubs/coltvedc/schdulMngt/view/drone/list.do"   # 교육일정 조회(로그인 불필요)
 PROBLEM_ALERT_AFTER = 8                # 연속 8회(약 2시간) 로그인 실패/목록 못 찾으면 1회 경고메일
 
 # 행(줄) 안에 이 중 하나라도 있어야 감시 대상으로 인정 (비우면 날짜만 봄)
-REQUIRE_ANY = ["멀티콥터", "재시험"]
+REQUIRE_ANY = []          # 과정 상세(차수 목록) 화면이라 날짜만으로 찾음
 
 # 감시 날짜: 이름 → 정규식 (JS 정규식)
 DATES = {
@@ -255,33 +256,6 @@ ROWS_JS = r"""
 }
 """
 
-LINKS_JS = r"""
-() => [...document.querySelectorAll('a')].map(a => ({
-  text: (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim(),
-  href: a.getAttribute('href') || '', onclick: a.getAttribute('onclick') || ''
-}))
-"""
-
-
-def open_link(page, home_url, link):
-    href, onclick = link["href"], link["onclick"]
-    if href and not href.lower().startswith(("javascript", "#")):
-        page.goto(urljoin(home_url, href), wait_until="domcontentloaded", timeout=30000)
-    else:
-        code = onclick or href[len("javascript:"):]
-        if not code.strip():
-            return False
-        page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
-        wait_idle(page, 8000)
-        try:
-            page.evaluate(f"() => {{ {code} }}")
-        except Exception:
-            pass
-    wait_idle(page)
-    time.sleep(random.uniform(1.5, 3.5))
-    return True
-
-
 def check_page(page):
     return page.evaluate(ROWS_JS, [DATES, REQUIRE_ANY, OPEN_WORDS, CLOSED_WORDS])
 
@@ -332,36 +306,69 @@ def goto_and_check(page, url, tag, results):
     return check_here(page, tag, results)
 
 
+def click_in_course_row(page, btn_words, tag):
+    """과정 이름이 있는 줄에서 버튼(교육신청/일정조회)을 눌러 차수 목록 화면으로 이동. 새 창이면 그 창을 돌려줌"""
+    row = None
+    for key in COURSE_KEYS:
+        loc = page.locator("tr", has_text=key)
+        if loc.count():
+            row = loc.first
+            log(f"[{tag}] 과정 줄 찾음: {key}")
+            break
+    if row is None:
+        log(f"[{tag}] 과정 줄({COURSE_KEYS[0]})을 못 찾음")
+        return None
+    btn = None
+    for w in btn_words:
+        loc = row.locator("a, button, input[type=button], input[type=submit], span[onclick]").filter(has_text=w)
+        if loc.count():
+            btn = loc.first
+            break
+        loc = row.locator(f"input[value*='{w}']")
+        if loc.count():
+            btn = loc.first
+            break
+    if btn is None:
+        log(f"[{tag}] 줄 안에 {btn_words} 버튼 없음")
+        return None
+    ctx = page.context
+    before = len(ctx.pages)
+    btn.click()
+    wait_idle(page)
+    time.sleep(random.uniform(2, 3.5))
+    if len(ctx.pages) > before:            # 팝업 새 창
+        newp = ctx.pages[-1]
+        try:
+            newp.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        wait_idle(newp)
+        log(f"[{tag}] 새 창 열림: {newp.url}")
+        return newp
+    return page                            # 같은 창 이동 또는 레이어 팝업
+
+
 def collect_rows(page):
     results = []
-    # ① 로그인 직후 도착한 페이지 (보통 LOGIN_URL로 지정한 접수신청 목록으로 돌아옴)
-    if check_here(page, "로그인직후", results):
+    # ① 접수신청 목록 → 무인멀티콥터 줄의 [교육신청] 클릭 → 차수(날짜) 목록 확인
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+    wait_idle(page)
+    time.sleep(random.uniform(1, 2.5))
+    p2 = click_in_course_row(page, APPLY_BTN_WORDS, "접수신청")
+    if p2 is not None and check_here(p2, "접수신청_차수목록", results):
         return results
-    # ② 재시험 페이지 주소 / 접수신청 목록 주소 직접 열기
-    for url, tag in [(TARGET_URL, "TARGET_URL"), (LOGIN_URL, "LOGIN_URL")]:
-        if url and url != page.url:
-            try:
-                if goto_and_check(page, url, tag, results):
-                    return results
-            except Exception as e:
-                log(f"[{tag}] 열기 실패: {e}")
-    # ③ 메뉴 링크 자동 탐색
-    home_url = page.url
-    links = page.evaluate(LINKS_JS)
-    targets, seen = [], set()
-    for ln in links:
-        key = (ln["href"], ln["onclick"])
-        if ln["text"] in MENU_TEXTS and key not in seen and (ln["href"] not in ("", "#") or ln["onclick"]):
-            seen.add(key)
-            targets.append(ln)
-    log(f"메뉴 링크 {len(links)}개 중 대상 {len(targets)}개: {[t['text'] for t in targets]}")
-    for ln in targets[:MAX_PAGES]:
-        try:
-            if open_link(page, home_url, ln):
-                if check_here(page, ln["text"], results):
-                    break
-        except Exception as e:
-            log(f"[{ln['text']}] 열기 실패: {e}")
+    # ② 못 찾으면 교육일정 조회 → 무인멀티콥터 줄의 [일정조회] 로 한 번 더 (원인 파악용)
+    try:
+        page.goto(SCHEDULE_URL, wait_until="domcontentloaded", timeout=30000)
+        wait_idle(page)
+        time.sleep(random.uniform(1, 2.5))
+        p3 = click_in_course_row(page, ["일정조회"], "교육일정")
+        if p3 is not None:
+            for r in check_here(p3, "교육일정_차수목록", []):
+                r["status"] = "unknown"          # 일정조회 화면은 접수 가능 여부 판단용이 아님
+                results.append(r)
+    except Exception as e:
+        log(f"[교육일정] 실패: {e}")
     return results
 
 
@@ -392,17 +399,25 @@ def main():
 
         def on_dialog(d):
             dialogs.append(d.message)
+            log(f"  [{d.type}] {d.message}")
             try:
-                d.accept()
+                if d.type == "confirm":
+                    d.dismiss()          # 신청 확정 같은 확인창은 절대 '확인' 안 누름
+                else:
+                    d.accept()
             except Exception:
                 pass
         page.on("dialog", on_dialog)
+        ctx.on("page", lambda pg: pg.on("dialog", on_dialog))   # 팝업 새 창에도 적용
 
         try:
             if not login(page, dialogs):
                 problem = f"{MAX_TRY}회 연속 로그인 실패 (캡차 인식 실패 또는 계정 문제)"
             else:
                 rows = collect_rows(page)
+                retest = [r for r in rows if "재시험" in r["text"]]
+                if retest:
+                    rows = retest
                 if not rows:
                     problem = "12/8·1/26 재시험 행을 찾지 못함 (페이지 구조/주소 확인 필요)"
                 for r in rows:
